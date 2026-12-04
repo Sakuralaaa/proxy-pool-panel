@@ -16,6 +16,7 @@ import (
 	"github.com/Sakuralaaa/proxy-pool-panel/internal/checker"
 	"github.com/Sakuralaaa/proxy-pool-panel/internal/config"
 	"github.com/Sakuralaaa/proxy-pool-panel/internal/geo"
+	"github.com/Sakuralaaa/proxy-pool-panel/internal/iptype"
 	"github.com/Sakuralaaa/proxy-pool-panel/internal/proxy"
 	"github.com/Sakuralaaa/proxy-pool-panel/internal/store"
 )
@@ -25,7 +26,9 @@ type Engine struct {
 	st  *store.Store
 	cfg *config.Manager
 	geo *geo.DB
+	ipt *iptype.DB
 
+	typeMu     sync.Mutex
 	running    atomic.Int64
 	checksDone atomic.Int64
 	checksOK   atomic.Int64
@@ -41,36 +44,46 @@ type Engine struct {
 }
 
 // New 创建引擎。
-func New(st *store.Store, cfg *config.Manager, g *geo.DB) *Engine {
-	return &Engine{st: st, cfg: cfg, geo: g, fetchNow: make(chan []int64, 8), results: make(chan store.CheckUpdate, 4096), startedAt: time.Now()}
+func New(st *store.Store, cfg *config.Manager, g *geo.DB, ipt *iptype.DB) *Engine {
+	return &Engine{st: st, cfg: cfg, geo: g, ipt: ipt, fetchNow: make(chan []int64, 8), results: make(chan store.CheckUpdate, 4096), startedAt: time.Now()}
 }
 
 // Run 启动所有后台循环（阻塞直到 ctx 结束）。
 func (e *Engine) Run(ctx context.Context) {
 	var wg sync.WaitGroup
-	wg.Add(5)
+	wg.Add(6)
 	go func() { defer wg.Done(); e.writer(ctx) }()
 	go func() { defer wg.Done(); e.scheduler(ctx) }()
 	go func() { defer wg.Done(); e.fetchLoop(ctx) }()
 	go func() { defer wg.Done(); e.cleanupLoop(ctx) }()
 	go func() {
 		defer wg.Done()
-		e.geo.Loop(ctx, func() bool { return e.cfg.Get().GeoEnabled }, func() { e.BackfillGeo(ctx) })
+		e.geo.Loop(ctx, func() bool { return e.cfg.Get().GeoEnabled }, func() { e.BackfillGeo(ctx); e.BackfillIPType(ctx) })
+	}()
+	go func() {
+		defer wg.Done()
+		e.ipt.Loop(ctx, func() {
+			if err := e.st.ResetIPTypes(); err != nil {
+				slog.Warn("重置 IP 类型失败", "err", err)
+			}
+			e.BackfillIPType(ctx)
+		})
 	}()
 	wg.Wait()
 }
 
 // RuntimeStats 是运行时状态。
 type RuntimeStats struct {
-	Running     int64      `json:"running"`
-	ChecksDone  int64      `json:"checks_done"`
-	ChecksOK    int64      `json:"checks_ok"`
-	LastCheckAt int64      `json:"last_check_at"`
-	Fetching    bool       `json:"fetching"`
-	LastFetchAt int64      `json:"last_fetch_at"`
-	NextFetchAt int64      `json:"next_fetch_at"`
-	UptimeSec   int64      `json:"uptime_sec"`
-	Geo         geo.Status `json:"geo"`
+	Running     int64         `json:"running"`
+	ChecksDone  int64         `json:"checks_done"`
+	ChecksOK    int64         `json:"checks_ok"`
+	LastCheckAt int64         `json:"last_check_at"`
+	Fetching    bool          `json:"fetching"`
+	LastFetchAt int64         `json:"last_fetch_at"`
+	NextFetchAt int64         `json:"next_fetch_at"`
+	UptimeSec   int64         `json:"uptime_sec"`
+	Geo         geo.Status    `json:"geo"`
+	IPType      iptype.Status `json:"ip_type"`
 }
 
 // Runtime 返回运行时状态。
@@ -83,7 +96,7 @@ func (e *Engine) Runtime() RuntimeStats {
 	return RuntimeStats{
 		Running: e.running.Load(), ChecksDone: e.checksDone.Load(), ChecksOK: e.checksOK.Load(),
 		LastCheckAt: e.lastCheck.Load(), Fetching: e.fetching.Load(), LastFetchAt: lf, NextFetchAt: next,
-		UptimeSec: int64(time.Since(e.startedAt).Seconds()), Geo: e.geo.Status(),
+		UptimeSec: int64(time.Since(e.startedAt).Seconds()), Geo: e.geo.Status(), IPType: e.ipt.Status(),
 	}
 }
 
@@ -164,6 +177,8 @@ func (e *Engine) FetchAll(ctx context.Context, ids []int64) {
 		e.lastFetch.Store(time.Now().Unix())
 	}
 	slog.Info("抓取完成", "listed", total, "new", newTotal)
+	// 新收录的代理先按入口 IP 分类，检测拿到出口 IP 后再更新
+	e.BackfillIPType(ctx)
 }
 
 // FetchSource 抓取单个源。
@@ -297,7 +312,65 @@ func (e *Engine) buildUpdate(r store.CheckRow, res checker.Result, set config.Se
 			u.Country = "-"
 		}
 	}
+	// 只有在 ASN 信息可用（或已关闭离线库）时才分类，否则留给回填，避免用不完整的信息覆盖旧结果
+	if !set.GeoEnabled || e.geo.Loaded() {
+		ip := res.ExitIP
+		if ip == "" {
+			ip = r.Proxy.Host
+		}
+		t := e.classify(ip, u.Country, u.ASN, u.ASOrg)
+		u.IPType, u.IPTypeConf, u.IPTypeSrc, u.RegCountry, u.Native = t.IPType, t.Conf, t.Src, t.RegCountry, t.Native
+	}
 	return u
+}
+
+// classify 计算一个 IP 的类型与原生/广播属性。
+func (e *Engine) classify(ip, geoCC string, asn uint, org string) store.TypeUpdate {
+	r := e.ipt.Classify(ip, asn, org)
+	reg := e.ipt.RegCountry(ip)
+	return store.TypeUpdate{IPType: r.Type, Conf: r.Confidence, Src: r.Source, RegCountry: reg, Native: iptype.NativeOf(geoCC, reg)}
+}
+
+// BackfillIPType 为尚未分类的代理补全 ip_type / native。
+func (e *Engine) BackfillIPType(ctx context.Context) {
+	set := e.cfg.Get()
+	if set.GeoEnabled && !e.geo.Loaded() {
+		return // 等离线库就绪后由其回调触发
+	}
+	e.typeMu.Lock()
+	defer e.typeMu.Unlock()
+	var after int64
+	n := 0
+	for ctx.Err() == nil {
+		rows, err := e.st.MissingIPType(after, 2000)
+		if err != nil || len(rows) == 0 {
+			break
+		}
+		ups := make([]store.TypeUpdate, 0, len(rows))
+		for _, r := range rows {
+			after = r.ID
+			cc, asn, org := r.Country, r.ASN, r.ASOrg
+			if e.geo.Loaded() {
+				if c2, a2, o2 := e.geo.Lookup(r.IP); c2 != "" || a2 != 0 {
+					cc, asn, org = c2, a2, o2
+				}
+			}
+			if cc == "-" {
+				cc = ""
+			}
+			t := e.classify(r.IP, cc, asn, org)
+			t.ID = r.ID
+			ups = append(ups, t)
+		}
+		if err := e.st.SetIPTypes(ups); err != nil {
+			slog.Warn("写入 IP 类型失败", "err", err)
+			return
+		}
+		n += len(ups)
+	}
+	if n > 0 {
+		slog.Info("IP 类型回填完成", "n", n)
+	}
 }
 
 func (e *Engine) writer(ctx context.Context) {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/Sakuralaaa/proxy-pool-panel/internal/config"
 	"github.com/Sakuralaaa/proxy-pool-panel/internal/geo"
+	"github.com/Sakuralaaa/proxy-pool-panel/internal/iptype"
 	"github.com/Sakuralaaa/proxy-pool-panel/internal/pool"
 	"github.com/Sakuralaaa/proxy-pool-panel/internal/proxy"
 	"github.com/Sakuralaaa/proxy-pool-panel/internal/store"
@@ -25,7 +26,7 @@ func setup(t *testing.T) (*httptest.Server, string) {
 	t.Cleanup(func() { st.Close() })
 	_ = st.SeedSources()
 	cfg, _ := config.NewManager(st)
-	eng := pool.New(st, cfg, geo.New(dir, "", ""))
+	eng := pool.New(st, cfg, geo.New(dir, "", ""), iptype.New(dir))
 	srv, err := New(st, cfg, eng, config.Boot{}, "pw", "test")
 	if err != nil {
 		t.Fatal(err)

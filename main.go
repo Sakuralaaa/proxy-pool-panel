@@ -18,6 +18,7 @@ import (
 
 	"github.com/Sakuralaaa/proxy-pool-panel/internal/config"
 	"github.com/Sakuralaaa/proxy-pool-panel/internal/geo"
+	"github.com/Sakuralaaa/proxy-pool-panel/internal/iptype"
 	"github.com/Sakuralaaa/proxy-pool-panel/internal/pool"
 	"github.com/Sakuralaaa/proxy-pool-panel/internal/store"
 	"github.com/Sakuralaaa/proxy-pool-panel/internal/web"
@@ -76,7 +77,8 @@ func main() {
 	}
 
 	g := geo.New(filepath.Join(boot.DataDir, "geoip"), boot.GeoCountryURL, boot.GeoASNURL)
-	eng := pool.New(st, cfg, g)
+	ipt := iptype.New(filepath.Join(boot.DataDir, "iptype"))
+	eng := pool.New(st, cfg, g, ipt)
 	srv, err := web.New(st, cfg, eng, boot, password, version)
 	if err != nil {
 		slog.Error("初始化 Web 服务失败", "err", err)

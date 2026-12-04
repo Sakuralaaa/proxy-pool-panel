@@ -23,6 +23,8 @@ type Filter struct {
 	SourceNames   []string
 	CheckedWithin time.Duration
 	Search        string
+	IPTypes       []string // residential / datacenter / mobile / unknown
+	Native        string   // "" 不限 | "1" 原生 | "0" 广播 | "unknown" 未知
 	IDs           []int64
 	Sort          string
 	Desc          bool
@@ -107,6 +109,21 @@ func ParseFilter(q url.Values, aliveDefault bool) Filter {
 			f.SourceNames = append(f.SourceNames, s)
 		}
 	}
+	seen := map[string]bool{}
+	for _, t := range splitCSV(q.Get("ip_type")) {
+		if n, ok := normIPType(t); ok && !seen[n] {
+			seen[n] = true
+			f.IPTypes = append(f.IPTypes, n)
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(q.Get("native"))) {
+	case "1", "true", "yes", "native", "原生":
+		f.Native = "1"
+	case "0", "false", "no", "broadcast", "广播":
+		f.Native = "0"
+	case "-1", "unknown", "未知":
+		f.Native = "unknown"
+	}
 	f.CheckedWithin = ParseDuration(q.Get("checked_within"))
 	f.Search = strings.TrimSpace(q.Get("q"))
 	f.Sort = q.Get("sort")
@@ -120,6 +137,21 @@ func ParseFilter(q url.Values, aliveDefault bool) Filter {
 		f.Offset = 0
 	}
 	return f
+}
+
+// normIPType 规范化类型名（接受中文与常见别名）。与 iptype.ValidType 保持一致，避免包循环依赖。
+func normIPType(s string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "residential", "res", "isp", "home", "broadband", "家宽", "住宅":
+		return "residential", true
+	case "datacenter", "dc", "hosting", "idc", "机房", "数据中心":
+		return "datacenter", true
+	case "mobile", "cellular", "mob", "移动", "蜂窝":
+		return "mobile", true
+	case "unknown", "none", "未知":
+		return "unknown", true
+	}
+	return "", false
 }
 
 func placeholders(n int) string {
@@ -190,6 +222,32 @@ func (f Filter) Where() (string, []any) {
 		}
 		conds = append(conds, "EXISTS(SELECT 1 FROM proxy_sources ps WHERE ps.proxy_id=p.id AND ("+strings.Join(sc, " OR ")+"))")
 	}
+	if len(f.IPTypes) > 0 {
+		var tc []string
+		var named []string
+		for _, t := range f.IPTypes {
+			if t == "unknown" {
+				tc = append(tc, "p.ip_type IN ('unknown','')")
+			} else {
+				named = append(named, t)
+			}
+		}
+		if len(named) > 0 {
+			tc = append(tc, "p.ip_type IN ("+placeholders(len(named))+")")
+			for _, v := range named {
+				args = append(args, v)
+			}
+		}
+		conds = append(conds, "("+strings.Join(tc, " OR ")+")")
+	}
+	switch f.Native {
+	case "1":
+		conds = append(conds, "p.native=1")
+	case "0":
+		conds = append(conds, "p.native=0")
+	case "unknown":
+		conds = append(conds, "p.native NOT IN (0,1)")
+	}
 	if len(f.IDs) > 0 {
 		conds = append(conds, "p.id IN ("+placeholders(len(f.IDs))+")")
 		for _, v := range f.IDs {
@@ -229,6 +287,8 @@ func (f Filter) OrderBy() string {
 		return "p.first_seen " + dir
 	case "fails":
 		return "p.consec_fail " + dir
+	case "ip_type":
+		return "p.ip_type " + dir + ", p.native DESC, p.latency_ms ASC"
 	case "host":
 		return "p.host " + dir + ", p.port " + dir
 	case "sources":
@@ -253,6 +313,11 @@ type Item struct {
 	Country     string   `json:"country"`
 	ASN         uint     `json:"asn"`
 	ASOrg       string   `json:"as_org"`
+	IPType      string   `json:"ip_type"`            // residential / datacenter / mobile / unknown
+	IPTypeConf  int      `json:"ip_type_confidence"` // 0-100
+	IPTypeSrc   string   `json:"ip_type_source,omitempty"`
+	RegCountry  string   `json:"reg_country"`
+	Native      *bool    `json:"native"` // true 原生 / false 广播 / null 未知
 	SuccessRate float64  `json:"success_rate"`
 	History     string   `json:"history"`
 	Checks      int      `json:"checks"`
@@ -273,7 +338,7 @@ func (it Item) Proxy() proxy.Proxy {
 	return proxy.Proxy{Protocol: it.Protocol, Host: it.Host, Port: it.Port, User: it.Username, Pass: it.Password}
 }
 
-const itemCols = `p.id,p.protocol,p.host,p.port,p.username,p.password,p.alive,p.latency_ms,p.exit_ip,p.country,p.asn,p.as_org,
+const itemCols = `p.id,p.protocol,p.host,p.port,p.username,p.password,p.alive,p.latency_ms,p.exit_ip,p.country,p.asn,p.as_org,p.ip_type,p.ip_type_conf,p.ip_type_src,p.reg_country,p.native,
  p.success_rate,p.history,p.checks,p.consec_fail,p.last_check_at,p.last_ok_at,p.first_seen,p.last_seen,p.speed_kbps,p.speed_at,p.last_error,p.archived,
  (SELECT group_concat(s.name, char(31)) FROM proxy_sources ps JOIN sources s ON s.id=ps.source_id WHERE ps.proxy_id=p.id) AS srcs,
  (SELECT COUNT(*) FROM proxy_sources ps WHERE ps.proxy_id=p.id) AS src_count`
@@ -301,14 +366,22 @@ func (s *Store) QueryProxies(f Filter, withTotal bool) ([]Item, int, error) {
 	var out []Item
 	for rows.Next() {
 		var it Item
-		var alive, arch, srcCount int
+		var alive, arch, srcCount, native int
 		var srcs *string
 		if err := rows.Scan(&it.ID, &it.Protocol, &it.Host, &it.Port, &it.Username, &it.Password, &alive, &it.LatencyMs, &it.ExitIP, &it.Country, &it.ASN, &it.ASOrg,
+			&it.IPType, &it.IPTypeConf, &it.IPTypeSrc, &it.RegCountry, &native,
 			&it.SuccessRate, &it.History, &it.Checks, &it.ConsecFail, &it.LastCheckAt, &it.LastOKAt, &it.FirstSeen, &it.LastSeen, &it.SpeedKBps, &it.SpeedAt, &it.LastError, &arch,
 			&srcs, &srcCount); err != nil {
 			return nil, 0, err
 		}
 		it.Alive, it.Archived = alive == 1, arch == 1
+		if it.IPType == "" {
+			it.IPType = "unknown"
+		}
+		if native == 0 || native == 1 {
+			b := native == 1
+			it.Native = &b
+		}
 		if it.Country == "-" {
 			it.Country = ""
 		}
@@ -341,6 +414,8 @@ type Stats struct {
 	ByCountry   []KV           `json:"by_country"`
 	LatencyHist []KV           `json:"latency_hist"`
 	BySource    []SourceStat   `json:"by_source"`
+	ByIPType    []KV           `json:"by_ip_type"` // count=全部，alive=存活
+	ByNative    []KV           `json:"by_native"`
 	Extra       map[string]any `json:"extra,omitempty"`
 }
 
@@ -411,10 +486,30 @@ func (s *Store) GetStats() (Stats, error) {
 	}
 	st.LatencyHist = full
 
+	st.ByIPType = kv(`SELECT CASE WHEN ip_type='' THEN 'unknown' ELSE ip_type END AS t, COUNT(*), COALESCE(SUM(alive),0) FROM proxies WHERE archived=0 GROUP BY t`)
+	st.ByIPType = fillKV(st.ByIPType, []string{"residential", "datacenter", "mobile", "unknown"})
+	st.ByNative = kv(`SELECT CASE native WHEN 1 THEN 'native' WHEN 0 THEN 'broadcast' ELSE 'unknown' END AS t, COUNT(*), COALESCE(SUM(alive),0) FROM proxies WHERE archived=0 GROUP BY t`)
+	st.ByNative = fillKV(st.ByNative, []string{"native", "broadcast", "unknown"})
+
 	if srcs, err := s.ListSources(); err == nil {
 		for _, x := range srcs {
 			st.BySource = append(st.BySource, SourceStat{ID: x.ID, Name: x.Name, Enabled: x.Enabled, Listed: x.Listed, Alive: x.Alive})
 		}
 	}
 	return st, nil
+}
+
+// fillKV 按固定顺序输出，缺失的键补 0。
+func fillKV(in []KV, keys []string) []KV {
+	m := map[string]KV{}
+	for _, k := range in {
+		m[k.Key] = k
+	}
+	out := make([]KV, 0, len(keys))
+	for _, k := range keys {
+		v := m[k]
+		v.Key = k
+		out = append(out, v)
+	}
+	return out
 }

@@ -110,6 +110,10 @@ func Open(dataDir string) (*Store, error) {
 		w.Close()
 		return nil, fmt.Errorf("初始化数据库: %w", err)
 	}
+	if err := migrate(w); err != nil {
+		w.Close()
+		return nil, fmt.Errorf("升级数据库: %w", err)
+	}
 	r, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(10000)&_pragma=query_only(1)")
 	if err != nil {
 		w.Close()
@@ -117,6 +121,43 @@ func Open(dataDir string) (*Store, error) {
 	}
 	r.SetMaxOpenConns(4)
 	return &Store{w: w, r: r}, nil
+}
+
+// migrate 为旧库补充后续版本新增的列（幂等）。
+func migrate(w *sql.DB) error {
+	have := map[string]bool{}
+	rows, err := w.Query(`PRAGMA table_info(proxies)`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var def any
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &def, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		have[name] = true
+	}
+	rows.Close()
+	cols := []struct{ name, def string }{
+		{"ip_type", "TEXT NOT NULL DEFAULT ''"},
+		{"ip_type_conf", "INTEGER NOT NULL DEFAULT 0"},
+		{"ip_type_src", "TEXT NOT NULL DEFAULT ''"},
+		{"reg_country", "TEXT NOT NULL DEFAULT ''"},
+		{"native", "INTEGER NOT NULL DEFAULT -1"},
+	}
+	for _, c := range cols {
+		if have[c.name] {
+			continue
+		}
+		if _, err := w.Exec(`ALTER TABLE proxies ADD COLUMN ` + c.name + ` ` + c.def); err != nil {
+			return err
+		}
+	}
+	_, err = w.Exec(`CREATE INDEX IF NOT EXISTS idx_proxies_iptype ON proxies(ip_type, native)`)
+	return err
 }
 
 // Close 关闭数据库。
@@ -407,6 +448,11 @@ type CheckUpdate struct {
 	Country     string
 	ASN         uint
 	ASOrg       string
+	IPType      string // 为空表示本次不更新分类
+	IPTypeConf  int
+	IPTypeSrc   string
+	RegCountry  string
+	Native      int
 	History     string
 	SuccessRate float64
 	ConsecFail  int
@@ -433,6 +479,11 @@ func (s *Store) ApplyChecks(ups []CheckUpdate) error {
 	  country=CASE WHEN ?<>'' THEN ? ELSE country END,
 	  asn=CASE WHEN ?>0 THEN ? ELSE asn END,
 	  as_org=CASE WHEN ?<>'' THEN ? ELSE as_org END,
+	  ip_type=CASE WHEN ?<>'' THEN ? ELSE ip_type END,
+	  ip_type_conf=CASE WHEN ?<>'' THEN ? ELSE ip_type_conf END,
+	  ip_type_src=CASE WHEN ?<>'' THEN ? ELSE ip_type_src END,
+	  reg_country=CASE WHEN ?<>'' THEN ? ELSE reg_country END,
+	  native=CASE WHEN ?<>'' THEN ? ELSE native END,
 	  checks=checks+1, successes=successes+?, history=?, success_rate=?, consec_fail=?, last_error=?,
 	  archived=?, archived_at=CASE WHEN ?=1 THEN ? ELSE archived_at END
 	  WHERE id=?`)
@@ -453,7 +504,8 @@ func (s *Store) ApplyChecks(ups []CheckUpdate) error {
 		ok := b2i(u.OK)
 		ar := b2i(u.Archive)
 		if _, err := upd.Exec(u.Now, u.NextCheckAt, ok, u.Now, ok, ok, u.LatencyMs, u.ExitIP, u.ExitIP, u.Country, u.Country,
-			u.ASN, u.ASN, u.ASOrg, u.ASOrg, ok, u.History, u.SuccessRate, u.ConsecFail, u.Err, ar, ar, u.Now, u.ID); err != nil {
+			u.ASN, u.ASN, u.ASOrg, u.ASOrg,
+			u.IPType, u.IPType, u.IPType, u.IPTypeConf, u.IPType, u.IPTypeSrc, u.IPType, u.RegCountry, u.IPType, u.Native, ok, u.History, u.SuccessRate, u.ConsecFail, u.Err, ar, ar, u.Now, u.ID); err != nil {
 			return err
 		}
 	}
@@ -570,6 +622,73 @@ func (s *Store) SetGeo(rows []GeoRow) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// TypeRow 是待分类代理的快照。
+type TypeRow struct {
+	ID      int64
+	IP      string
+	Country string
+	ASN     uint
+	ASOrg   string
+}
+
+// MissingIPType 返回尚未分类的代理（ip_type 为空），afterID 用于分页。
+func (s *Store) MissingIPType(afterID int64, limit int) ([]TypeRow, error) {
+	rows, err := s.r.Query(`SELECT id, CASE WHEN exit_ip<>'' THEN exit_ip ELSE host END, country, asn, as_org FROM proxies
+	  WHERE ip_type='' AND archived=0 AND id>? ORDER BY id LIMIT ?`, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TypeRow
+	for rows.Next() {
+		var r TypeRow
+		if err := rows.Scan(&r.ID, &r.IP, &r.Country, &r.ASN, &r.ASOrg); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// TypeUpdate 是一条分类结果。
+type TypeUpdate struct {
+	ID         int64
+	IPType     string
+	Conf       int
+	Src        string
+	RegCountry string
+	Native     int
+}
+
+// SetIPTypes 批量写入分类结果。
+func (s *Store) SetIPTypes(ups []TypeUpdate) error {
+	if len(ups) == 0 {
+		return nil
+	}
+	tx, err := s.w.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	st, err := tx.Prepare(`UPDATE proxies SET ip_type=?, ip_type_conf=?, ip_type_src=?, reg_country=?, native=? WHERE id=?`)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	for _, u := range ups {
+		if _, err := st.Exec(u.IPType, u.Conf, u.Src, u.RegCountry, u.Native, u.ID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ResetIPTypes 清空全部分类结果，等待回填重新计算（数据集更新后调用）。
+func (s *Store) ResetIPTypes() error {
+	_, err := s.w.Exec(`UPDATE proxies SET ip_type='' WHERE archived=0`)
+	return err
 }
 
 // ---------- API keys ----------

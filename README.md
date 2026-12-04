@@ -42,11 +42,12 @@
 - 并发数、超时、各类间隔都可以在面板里修改，立即生效
 - 按需测速：对选中的代理或延迟最低的前 N 个，通过代理下载测速文件来计算吞吐
 - 国家和 ASN 信息来自 DB-IP Lite 离线库（CC BY 4.0，无需许可证密钥），启动时下载、每月更新；下载失败不影响其它功能
+- **IP 类型**：给每个代理的出口 IP（没有出口 IP 时用入口 IP）打上 家宽 / 机房 / 移动 / 未知 标签，以及 原生 / 广播 标签；全部使用免费离线数据，启动时下载、每周刷新，详见 [IP 类型与原生/广播](#ip-类型与原生广播)
 
 **面板**
 - 管理员登录（`ADMIN_PASSWORD`）
-- 概览：已收集/存活/待检测数量、延迟分布、国家分布、按来源统计、最近检测与抓取时间
-- 代理列表：可按协议、国家（支持 `!CN` 排除）、最大延迟、最低成功率、仅存活、来源、最近检测时间、关键词筛选，支持排序和分页
+- 概览：已收集/存活/待检测数量、延迟分布、国家分布、IP 类型分布、原生/广播分布、按来源统计、最近检测与抓取时间
+- 代理列表：可按协议、国家（支持 `!CN` 排除）、最大延迟、最低成功率、IP 类型（多选）、原生/广播、仅存活、来源、最近检测时间、关键词筛选，支持排序和分页
 - 可一键复制筛选结果，也可导出为 TXT、`socks5://` 行、JSON 或 Clash YAML
 - 订阅源管理、设置、API 密钥（多个密钥，支持备注、吊销、删除，并统计调用次数）
 
@@ -126,6 +127,9 @@ HOST=http://服务器IP:8080
 curl "$HOST/api/proxy/random?key=$KEY&country=us"
 # → socks5://1.2.3.4:1080
 
+# 只要原生家宽 / 移动 IP
+curl "$HOST/api/proxy/random?key=$KEY&ip_type=residential,mobile&native=1"
+
 # 在 Python 里用（需要 pip install "requests[socks]"）
 # proxy = requests.get(f"{HOST}/api/proxy/random?key={KEY}&max_latency=2000").text.strip()
 # requests.get(url, proxies={"http": proxy.replace("socks5://","socks5h://"), "https": proxy.replace("socks5://","socks5h://")})
@@ -152,10 +156,14 @@ curl "$HOST/api/proxy/random?key=$KEY&country=us"
 | `alive` | 默认 `1` 只返回存活代理；`0` 返回全部未归档代理 | `1` |
 | `source` | 来源的 ID 或名称，逗号分隔 | `monosans` |
 | `checked_within` | 只要在多久之内检测过的代理（`30m`、`2h`、`1d` 或秒数） | `30m` |
+| `ip_type` | IP 类型，逗号分隔多选：`residential`（家宽）/ `datacenter`（机房）/ `mobile`（移动）/ `unknown`（未知）；也接受 `家宽`、`机房`、`移动`、`未知`、`dc`、`isp` 等别名 | `residential,mobile` |
+| `native` | `1` 只要原生 IP，`0` 只要广播 IP，`unknown` 只要无法判断的 | `1` |
 | `limit` | 返回条数上限（默认和最大值都是 50000） | `100` |
-| `sort` / `order` | `latency`（默认）/ `success` / `speed` / `last_check` / `country`；`asc` / `desc` | `sort=success&order=desc` |
+| `sort` / `order` | `latency`（默认）/ `success` / `speed` / `last_check` / `country` / `ip_type`；`asc` / `desc` | `sort=success&order=desc` |
 
 ### 接口一览
+
+以上参数对 `/sub/resin`、`/sub/clash`、`/sub/{format}`、`/api/proxies`、`/api/proxy/random` 以及面板的导出（`/admin/api/export`）全部有效。
 
 #### `GET /sub/resin`：Resin 订阅
 
@@ -163,6 +171,8 @@ curl "$HOST/api/proxy/random?key=$KEY&country=us"
 
 ```bash
 curl "http://服务器IP:8080/sub/resin?key=$KEY&country=us,jp&max_latency=1500&min_success=0.6&limit=500"
+# 只要家宽 + 移动，且是原生 IP
+curl "http://服务器IP:8080/sub/resin?key=$KEY&ip_type=residential,mobile&native=1"
 ```
 
 #### `GET /api/proxies`：JSON 列表
@@ -178,6 +188,8 @@ curl -H "X-API-Key: $KEY" "http://服务器IP:8080/api/proxies?country=us&limit=
     "id": 843, "protocol": "socks5", "host": "138.68.60.8", "port": 1080,
     "url": "socks5://138.68.60.8:1080", "alive": true, "latency_ms": 106,
     "exit_ip": "138.68.60.8", "country": "US", "asn": 14061, "as_org": "DigitalOcean, LLC",
+    "ip_type": "datacenter", "ip_type_confidence": 90, "ip_type_source": "asn-list",
+    "reg_country": "US", "native": true,
     "success_rate": 1, "history": "1111111111", "checks": 10, "consec_fail": 0,
     "last_check_at": 1796354238, "speed_kbps": 32182.6, "sources": ["proxifly", "iplocate"]
   }]
@@ -185,6 +197,14 @@ curl -H "X-API-Key: $KEY" "http://服务器IP:8080/api/proxies?country=us&limit=
 ```
 
 加上 `format=txt|urls|clash` 可以返回其它格式。
+
+| 字段 | 说明 |
+|---|---|
+| `ip_type` | `residential` 家宽 / `datacenter` 机房 / `mobile` 移动 / `unknown` 未知 |
+| `ip_type_confidence` | 置信度 0–100（启发式估计，不是概率） |
+| `ip_type_source` | 判断依据：`asn-list` 机房 ASN 列表、`cidr-list` 机房网段列表、`builtin` 内置常见 ASN、`org-keyword` ASN 组织名关键词、`none` 无依据 |
+| `reg_country` | RIR 登记的注册国家 |
+| `native` | `true` 原生（注册国家 = 定位国家）、`false` 广播（两者不同）、`null` 无法判断 |
 
 #### `GET /api/proxy/random`：随机一条
 
@@ -208,7 +228,7 @@ curl "http://服务器IP:8080/sub/clash?key=$KEY&limit=100" -o proxies.yaml
 #### `GET /healthz`：健康检查（无需认证）
 
 ```bash
-curl http://服务器IP:8080/healthz   # {"status":"ok","version":"v0.1.0"}
+curl http://服务器IP:8080/healthz   # {"status":"ok","version":"v0.2.0"}
 ```
 
 #### 管理接口（会话）
@@ -346,6 +366,39 @@ curl -b cj -H 'X-Requested-With: ppp' -H 'Content-Type: application/json' \
 - 删除的代理若仍在订阅源中，会在下次抓取时重新加入。
 - 刚启动时列表可能为空，需要等待首次抓取和检测完成。
 
+| 列 / 筛选 | 说明 |
+|---|---|
+| 类型 | 第一个标签是 IP 类型（家宽 / 机房 / 移动 / 未知），第二个是原生 / 广播（无法判断时不显示）；悬停可看置信度、判断依据、注册国家和定位国家 |
+| IP 类型 | 多选，不选表示不限 |
+| 原生 / 广播 | 原生：注册国家与定位国家相同；广播：两者不同；未知：缺少其中之一 |
+
+### IP 类型与原生/广播
+
+**这是启发式判断，只能作参考。** 绝大多数免费公开代理都是机房 IP（云服务器、VPS 上的开放代理），被标成“家宽”的通常是被入侵或误开放的家用路由器 / 物联网设备，存活时间往往很短。
+
+判断对象是检测时记录的**出口 IP**（没有时用入口 IP）。
+
+**家宽 / 机房 / 移动**，按以下顺序，命中即停止：
+
+1. ASN 在机房 ASN 列表中 → 机房（置信度 90）
+2. IP 落在机房网段列表中 → 机房（85）
+3. ASN 在内置的常见 ASN 表中（大型云厂商、各国主要运营商、移动运营商）→ 对应类型（75–85）
+4. ASN 组织名关键词：`hosting`、`cloud`、`server`、`datacenter`、`VPS`、`colo` 等 → 机房（70）；`mobile`、`wireless`、`cellular` 及常见移动运营商名 → 移动（65）；`telecom`、`broadband`、`cable`、`communications` 及常见宽带运营商名 → 家宽（60）；`internet`、`network`、`online` 等小型 ISP 常见命名 → 家宽（45）
+5. 都不命中 → 未知
+
+**原生 / 广播**：比较 DB-IP 定位到的国家与该 IP 在 RIR（地区互联网注册机构）登记的国家。相同为原生，不同为广播（常见于在别国注册、在本国广播的机房网段），任何一方缺失为未知。这个属性与家宽/机房相互独立。
+
+**数据来源**（均免费、无需密钥；启动时下载到 `DATA_DIR/iptype/`，每周刷新一次；下载失败时沿用已有文件，没有文件时仍可用内置 ASN 表和关键词判断）：
+
+| 数据 | 来源 |
+|---|---|
+| 机房 ASN | [X4BNet/lists_vpn](https://github.com/X4BNet/lists_vpn) `input/datacenter/ASN.txt`、[brianhama/bad-asn-list](https://github.com/brianhama/bad-asn-list) |
+| 机房 IPv4 网段 | [X4BNet/lists_vpn](https://github.com/X4BNet/lists_vpn) `output/datacenter/ipv4.txt`、[jhassine/server-ip-addresses](https://github.com/jhassine/server-ip-addresses)（含 AWS、GCP、Azure、Oracle、Cloudflare 等官方网段） |
+| 注册国家 | 五大 RIR 的 delegated-extended 统计：ARIN、RIPE NCC、APNIC、LACNIC、AFRINIC（官方 FTP，失败时用 RIPE 的镜像） |
+| 定位国家 / ASN | DB-IP Lite（见上文） |
+
+GitHub 上的列表在 raw.githubusercontent.com 不可用时自动改用 jsDelivr 镜像。每次启动和每次数据刷新后，会对所有未归档代理重新分类。
+
 ### 测速
 
 可测速选中的代理，或延迟最低的前 N 条。通过代理下载测速地址，计算平均吞吐。
@@ -404,6 +457,7 @@ go vet ./... && go test ./...
 - **免费公开代理不可信。** 这些代理的运营者身份不明，可能记录、篡改或注入流量。**不要通过它们传输密码、Cookie、支付信息或任何敏感数据**，也不要关闭 TLS 证书校验。
 - 本项目只是一个通用的代理收集、检测和筛选工具，不提供任何绕过网站风控、验证码或批量注册账号的功能。请遵守目标网站的服务条款和当地法律，后果由使用者自行承担。
 - IP 地理数据来自 [DB-IP](https://db-ip.com)，以 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 授权。
+- IP 类型（家宽 / 机房 / 移动、原生 / 广播）是基于公开列表和名称关键词的启发式判断，可能出错，请勿作为唯一依据。
 
 ## License
 

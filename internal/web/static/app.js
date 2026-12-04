@@ -67,6 +67,15 @@
     return h ? `${h} 小时 ${m} 分` : `${m} 分钟`;
   };
   const dash = '<span class="faint">—</span>';
+  const IPT = { residential: ['家宽', 't-res'], datacenter: ['机房', 't-dc'], mobile: ['移动', 't-mob'], unknown: ['未知', 't-unk'] };
+  const NAT = { native: '原生', broadcast: '广播', unknown: '未知' };
+  function typeCell(it) {
+    const t = IPT[it.ip_type] || IPT.unknown;
+    const tip = [`类型：${t[0]}`, it.ip_type_confidence ? `置信度 ${it.ip_type_confidence}` : '', it.ip_type_source ? `依据 ${it.ip_type_source}` : '',
+      it.reg_country ? `注册地 ${it.reg_country}` : '', it.country ? `定位 ${it.country}` : ''].filter(Boolean).join(' · ');
+    const n = it.native === true ? '<span class="tag t-nat">原生</span>' : it.native === false ? '<span class="tag t-bc">广播</span>' : '';
+    return `<span class="types" title="${esc(tip)}"><span class="tag ${t[1]}">${t[0]}</span>${n}</span>`;
+  }
 
   function toast(msg, err) {
     const el = document.createElement('div');
@@ -273,6 +282,13 @@
       const maxC = Math.max(1, ...countries.map((x) => x.count));
       const srcs = (s.by_source || []).filter((x) => x.enabled || x.listed).sort((a, b) => b.alive - a.alive || b.listed - a.listed).slice(0, 10);
       const geo = rt.geo || {};
+      const ipt = rt.ip_type || {};
+      const types = s.by_ip_type || [];
+      const maxT = Math.max(1, ...types.map((x) => x.alive || 0));
+      const nats = s.by_native || [];
+      const maxN = Math.max(1, ...nats.map((x) => x.alive || 0));
+      const aliveBars = (list, max, label) => `<div class="hbars">${list.map((x) => `
+                <div class="hbar"><span class="key">${label(x.key)}</span><div class="track"><div class="fill" style="width:${((x.alive || 0) / max) * 100}%"></div></div><span class="num">${fmtNum(x.alive || 0)}</span></div>`).join('')}</div>`;
       const yes = (b) => (b ? '<span class="status ok">已加载</span>' : '<span class="status dead">未加载</span>');
       main.innerHTML = `
         <div class="page-head">
@@ -303,6 +319,12 @@
                 : `<div class="empty"><div class="ico">${I.inbox}</div><div class="t">${geo.country_loaded ? '暂无存活代理' : '离线 IP 库未加载'}</div></div>`}
               </div></div>
           </div>
+          <div class="grid g2">
+            <div class="card flex"><div class="card-h"><h2>IP 类型</h2></div>
+              <div class="card-b">${aliveBars(types, maxT, (k) => (IPT[k] || IPT.unknown)[0])}</div></div>
+            <div class="card flex"><div class="card-h"><h2>原生 / 广播</h2></div>
+              <div class="card-b">${aliveBars(nats, maxN, (k) => NAT[k] || k)}</div></div>
+          </div>
           <div class="grid g3">
             <div class="card"><div class="card-h"><h2>按来源</h2><a class="link" href="#/sources">全部订阅源${I.arrow}</a></div>
               <div class="table-wrap"><table><thead><tr><th>来源</th><th class="right">收录</th><th class="right">存活</th><th style="width:36%">存活率</th></tr></thead><tbody>
@@ -320,6 +342,8 @@
                   <dt>国家库</dt><dd>${yes(geo.country_loaded)}</dd>
                   <dt>ASN 库</dt><dd>${yes(geo.asn_loaded)}</dd>
                   <dt>IP 库更新</dt><dd>${geo.country_date ? shortTime(geo.country_date) : '—'}</dd>
+                  <dt>类型数据</dt><dd>${yes(ipt.loaded)}</dd>
+                  <dt>类型数据更新</dt><dd>${ipt.updated_at ? shortTime(ipt.updated_at) : '—'}</dd>
                 </dl>
               </div></div>
             </div>
@@ -339,16 +363,17 @@
 
   // ---------- 代理列表 ----------
   const pf = {
-    protocol: '', country: '', max_latency: '', min_success: '', alive: '1', source: '', checked_within: '', archived: '', q: '',
+    protocol: '', country: '', max_latency: '', min_success: '', alive: '1', source: '', checked_within: '', archived: '', q: '', ip_type: [], native: '',
     sort: 'latency', order: 'asc', page: 1, page_size: 50,
   };
   const selected = new Set();
 
   function filterQuery(withPage) {
     const p = new URLSearchParams();
-    for (const k of ['protocol', 'country', 'max_latency', 'min_success', 'source', 'checked_within', 'archived', 'q', 'sort', 'order']) {
+    for (const k of ['protocol', 'country', 'max_latency', 'min_success', 'source', 'checked_within', 'archived', 'native', 'q', 'sort', 'order']) {
       if (pf[k] !== '' && pf[k] != null) p.set(k, pf[k]);
     }
+    if (pf.ip_type.length) p.set('ip_type', pf.ip_type.join(','));
     p.set('alive', pf.alive === '1' ? '1' : '0');
     if (withPage) { p.set('page', pf.page); p.set('page_size', pf.page_size); }
     return p.toString();
@@ -372,8 +397,10 @@
           <label class="field">${lbl('最低成功率')}${sel('min_success', [['', '不限'], ['0.3', '≥ 30%'], ['0.5', '≥ 50%'], ['0.6', '≥ 60%'], ['0.8', '≥ 80%'], ['1', '100%']])}</label>
           <label class="field">${lbl('来源')}${sel('source', [['', '全部来源'], ...sources.map((s) => [String(s.id), s.name])])}</label>
           <label class="field">${lbl('最近检测')}${sel('checked_within', [['', '不限'], ['10m', '10 分钟内'], ['30m', '30 分钟内'], ['1h', '1 小时内'], ['6h', '6 小时内'], ['24h', '24 小时内']])}</label>
+          <div class="field span2">${lbl('IP 类型')}<div class="pills">${Object.entries(IPT).map(([k, [l]]) => `<label class="pill ${pf.ip_type.includes(k) ? 'on' : ''}"><input type="checkbox" name="ip_type" value="${k}" ${pf.ip_type.includes(k) ? 'checked' : ''}>${l}</label>`).join('')}</div></div>
+          <label class="field">${lbl('原生 / 广播')}${sel('native', [['', '不限'], ['1', '原生'], ['0', '广播'], ['unknown', '未知']])}</label>
           <label class="field">${lbl('搜索')}<input name="q" value="${esc(pf.q)}" placeholder="IP / 运营商"></label>
-          <div class="field">${lbl('范围')}<div class="checks">
+          <div class="field span2">${lbl('范围')}<div class="checks">
             <label class="chk"><input type="checkbox" name="alive" ${pf.alive === '1' ? 'checked' : ''}>仅存活</label>
             <label class="chk"><input type="checkbox" name="archived" ${pf.archived === 'only' ? 'checked' : ''}>已归档</label>
           </div></div>
@@ -404,7 +431,9 @@
       clearTimeout(debounce);
       debounce = setTimeout(() => {
         const fd = new FormData(form);
-        for (const k of ['protocol', 'country', 'max_latency', 'min_success', 'source', 'checked_within', 'q']) pf[k] = (fd.get(k) || '').trim();
+        for (const k of ['protocol', 'country', 'max_latency', 'min_success', 'source', 'checked_within', 'native', 'q']) pf[k] = (fd.get(k) || '').trim();
+        pf.ip_type = fd.getAll('ip_type');
+        form.querySelectorAll('label.pill').forEach((l) => l.classList.toggle('on', l.querySelector('input').checked));
         pf.alive = form.alive.checked ? '1' : '0';
         pf.archived = form.archived.checked ? 'only' : '';
         pf.page = 1;
@@ -487,6 +516,7 @@
           <td class="num right">${it.alive ? fmtLat(it.latency_ms) : dash}</td>
           <td><span class="succ"><span class="hist" title="最近 ${hs.length} 次检测">${h}</span><span class="num">${it.checks ? pct(it.success_rate) : ''}</span></span></td>
           <td>${esc(it.country) || dash}</td>
+          <td>${typeCell(it)}</td>
           <td title="${esc(it.asn ? 'AS' + it.asn + ' ' + (it.as_org || '') : '')}"><span class="cell" style="max-width:160px">${it.asn ? 'AS' + it.asn + ' <span class="muted">' + esc(it.as_org || '') + '</span>' : dash}</span></td>
           <td class="mono" title="${esc(it.exit_ip)}"><span class="cell" style="max-width:130px">${esc(it.exit_ip) || dash}</span></td>
           <td class="num right">${it.speed_kbps ? fmtSpeed(it.speed_kbps) : dash}</td>
@@ -496,8 +526,8 @@
       }).join('');
       document.getElementById('tbl').innerHTML = `<table><thead><tr>
           <th class="chk"><input type="checkbox" id="chk-all" aria-label="全选"></th>
-          ${th('host', '地址')}<th>协议</th><th>状态</th>${th('latency', '延迟', 'right')}${th('success', '成功率')}${th('country', '国家')}<th>ASN</th><th>出口 IP</th>${th('speed', '速度', 'right')}${th('sources', '来源')}${th('last_check', '最近检测', 'right')}
-        </tr></thead><tbody>${rows || emptyRow(12, '没有符合条件的代理', '调整筛选条件，或等待抓取与检测完成')}</tbody></table>`;
+          ${th('host', '地址')}<th>协议</th><th>状态</th>${th('latency', '延迟', 'right')}${th('success', '成功率')}${th('country', '国家')}${th('ip_type', '类型')}<th>ASN</th><th>出口 IP</th>${th('speed', '速度', 'right')}${th('sources', '来源')}${th('last_check', '最近检测', 'right')}
+        </tr></thead><tbody>${rows || emptyRow(13, '没有符合条件的代理', '调整筛选条件，或等待抓取与检测完成')}</tbody></table>`;
       const pages = Math.max(1, Math.ceil(d.total / pf.page_size));
       const from = d.total ? (pf.page - 1) * pf.page_size + 1 : 0, to = Math.min(d.total, pf.page * pf.page_size);
       document.getElementById('pager').innerHTML = `

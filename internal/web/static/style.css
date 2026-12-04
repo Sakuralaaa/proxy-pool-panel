@@ -189,6 +189,13 @@ td.empty { height: auto; white-space: normal; }
 .tag { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: 99px; font-size: 11.5px; line-height: 1; color: var(--text-2); white-space: nowrap; font-weight: 500; vertical-align: middle; }
 .tag.acc { border-color: transparent; background: var(--accent-soft); color: var(--accent); }
 .tag.plain { border-color: transparent; background: var(--hover); color: var(--muted); }
+.types { display: inline-flex; gap: 4px; align-items: center; }
+.tag.t-res { border-color: transparent; background: var(--accent-soft); color: var(--accent); }
+.tag.t-mob { border-color: var(--accent-ring); color: var(--accent); }
+.tag.t-dc { border-color: transparent; background: var(--hover); color: var(--text-2); }
+.tag.t-unk { border-style: dashed; color: var(--muted); }
+.tag.t-nat { color: var(--text); }
+.tag.t-bc { border-color: transparent; background: var(--hover); color: var(--muted); }
 .err-text { color: var(--accent); font-size: 12px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle; }
 .plus { color: var(--muted); font-size: 12px; margin-left: 4px; }
 .fail { color: var(--accent); font-size: 12px; margin-left: 4px; font-variant-numeric: tabular-nums; }
@@ -256,6 +263,17 @@ label.chk { display: inline-flex; gap: 8px; align-items: center; cursor: pointer
 }
 .filters { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; padding: 20px; border-bottom: 1px solid var(--line); }
 .filters .checks { display: flex; align-items: center; gap: 24px; }
+.filters .span2 { grid-column: span 2; }
+.pills { display: flex; gap: 8px; flex-wrap: wrap; }
+label.pill {
+  display: inline-flex; align-items: center; height: var(--h); padding: 0 14px; border: 1px solid var(--line-strong); border-radius: var(--r-sm);
+  font-size: 13px; color: var(--text-2); background: var(--panel); cursor: pointer; user-select: none; white-space: nowrap;
+  transition: background .15s, border-color .15s, color .15s;
+}
+label.pill:hover { border-color: var(--faint); background: var(--hover); color: var(--text); }
+label.pill input { position: absolute; opacity: 0; width: 0; height: 0; pointer-events: none; }
+label.pill.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+label.pill:focus-within { box-shadow: 0 0 0 3px var(--accent-soft); }
 .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-height: 56px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
 .toolbar .meta { display: inline-flex; align-items: center; gap: 12px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .toolbar .meta b { color: var(--text); font-weight: 600; }
