@@ -1,0 +1,5 @@
+/data/
+/proxy-pool-panel
+*.db
+*.db-*
+*.mmdb

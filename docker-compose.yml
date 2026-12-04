@@ -1,0 +1,51 @@
+# 用法：
+#   仅面板：            docker compose up -d
+#   面板 + Resin 网关：  docker compose --profile resin up -d
+# 启动前请把下面的 ADMIN_PASSWORD / API_KEY / RESIN_* 改成你自己的随机值（也可写进同目录的 .env 文件）。
+services:
+  panel:
+    image: ghcr.io/sakuralaaa/proxy-pool-panel:latest
+    container_name: proxy-pool-panel
+    restart: unless-stopped
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change-me}
+      # 可选：启动时自动创建这个 API 密钥，方便下面的 Resin 直接订阅
+      API_KEY: ${API_KEY:-ppk_change_me_to_a_long_random_string}
+      TZ: Asia/Shanghai
+      # FETCH_INTERVAL_MIN: 30
+      # CHECK_CONCURRENCY: 200
+      # CHECK_TIMEOUT_SEC: 10
+    ports:
+      - "8080:8080"
+    volumes:
+      - panel_data:/data
+
+  # —— 可选：Resin 代理网关（github.com/Resinat/Resin）——
+  # 启动后打开 http://<服务器IP>:2260 → 订阅管理 → 添加远程订阅：
+  #   http://panel:8080/sub/resin?key=<API_KEY>&max_latency=3000&min_success=0.6
+  # 爬虫统一走 socks5h://<服务器IP>:2260，用户名密码 "Default:<RESIN_PROXY_TOKEN>"
+  resin:
+    image: ghcr.io/resinat/resin:latest
+    container_name: resin
+    restart: unless-stopped
+    profiles: ["resin"]
+    depends_on:
+      - panel
+    environment:
+      RESIN_ADMIN_TOKEN: ${RESIN_ADMIN_TOKEN:-change-me-admin}
+      RESIN_PROXY_TOKEN: ${RESIN_PROXY_TOKEN:-change-me-proxy}
+      RESIN_LISTEN_ADDRESS: 0.0.0.0
+      RESIN_PORT: 2260
+      TZ: Asia/Shanghai
+    ports:
+      - "2260:2260"
+    volumes:
+      - resin_cache:/var/cache/resin
+      - resin_state:/var/lib/resin
+      - resin_log:/var/log/resin
+
+volumes:
+  panel_data:
+  resin_cache:
+  resin_state:
+  resin_log:
